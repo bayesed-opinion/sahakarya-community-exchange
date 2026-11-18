@@ -186,3 +186,292 @@ create table public.requests (
 );
 
 -- ---------------------------------------------------------------------
+-- 5. EXCHANGES: the ledger. Every completed row is impact evidence.
+-- ---------------------------------------------------------------------
+create table public.exchanges (
+  id                uuid primary key default gen_random_uuid(),
+  listing_id        uuid references public.listings(id) on delete set null,
+  request_id        uuid references public.requests(id) on delete set null,
+  provider_id       uuid not null references public.profiles(id) on delete cascade,
+  receiver_id       uuid not null references public.profiles(id) on delete cascade,
+  exchange_type     text not null check (exchange_type in ('give','lend','sell','service','product_sale')),
+  replacement_value numeric(10,2) not null default 0 check (replacement_value >= 0),
+  amount_paid       numeric(10,2) not null default 0 check (amount_paid >= 0),
+  maker_earning     numeric(10,2) not null default 0 check (maker_earning >= 0),
+  weight_kg         numeric(8,2)  not null default 0 check (weight_kg >= 0),
+  message           text,
+  status            text not null default 'requested'
+                    check (status in ('requested','accepted','completed','declined','cancelled')),
+  initiated_by      uuid references public.profiles(id) on delete set null,
+  logged_by         uuid references public.profiles(id) on delete set null,
+  is_sample         boolean not null default false,
+  created_at        timestamptz not null default now(),
+  accepted_at       timestamptz,
+  completed_at      timestamptz,
+  constraint different_people check (provider_id <> receiver_id)
+);
+
+-- Fill values from the listing so the ledger is consistent.
+create or replace function public.a_exchange_defaults() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare
+  l public.listings;
+begin
+  if new.listing_id is null then
+    if new.exchange_type in ('service','product_sale') then
+      new.maker_earning := new.amount_paid;
+    end if;
+    return new;
+  end if;
+
+  select * into l from public.listings where id = new.listing_id;
+  if l.id is null then raise exception 'Listing not found'; end if;
+
+  if tg_op = 'INSERT' then
+    if l.status <> 'available' then
+      raise exception 'This listing is no longer available';
+    end if;
+    new.provider_id   := l.owner_id;
+    new.exchange_type := case when l.kind = 'skill'   then 'service'
+                              when l.kind = 'product' then 'product_sale'
+                              else l.mode end;
+    if new.replacement_value = 0 then new.replacement_value := l.replacement_value; end if;
+    if new.amount_paid = 0       then new.amount_paid       := l.price; end if;
+    if new.weight_kg = 0         then new.weight_kg         := l.weight_kg; end if;
+    new.is_sample := new.is_sample or l.is_sample;
+  end if;
+
+  new.maker_earning := case
+    when l.kind = 'product' then greatest(new.amount_paid - l.material_cost - l.platform_fee, 0)
+    when l.kind = 'skill'   then new.amount_paid
+    else 0 end;
+  return new;
+end $$;
+
+-- Who may move an exchange between states.
+create or replace function public.b_exchange_guard() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare
+  me    uuid    := public.my_profile_id();
+  staff boolean := public.is_staff();
+begin
+  if tg_op = 'INSERT' then
+    new.initiated_by := coalesce(me, new.initiated_by);
+    new.logged_by    := coalesce(me, new.logged_by);
+    if new.status in ('accepted','completed') then new.accepted_at := now(); end if;
+    if new.status = 'completed' then new.completed_at := now(); end if;
+    return new;
+  end if;
+
+  if auth.uid() is not null and not staff then
+    if new.provider_id <> old.provider_id or new.receiver_id <> old.receiver_id
+       or new.listing_id is distinct from old.listing_id then
+      raise exception 'Exchange parties cannot be changed';
+    end if;
+    if old.status in ('completed','declined','cancelled') then
+      raise exception 'This exchange is already closed';
+    end if;
+    if new.status <> old.status then
+      if new.status = 'requested' then
+        raise exception 'Invalid status change';
+      elsif new.status in ('accepted','declined') and (old.status <> 'requested' or me = old.initiated_by) then
+        raise exception 'The other person must accept or decline';
+      elsif new.status = 'cancelled' and old.status = 'requested' and me <> old.initiated_by then
+        raise exception 'Decline the request instead';
+      elsif new.status = 'completed' and (old.status <> 'accepted' or me <> old.provider_id) then
+        raise exception 'Only the giver can mark an accepted exchange as completed';
+      end if;
+    end if;
+  end if;
+
+  if new.status <> old.status then
+    if new.status = 'accepted'  then new.accepted_at  := now(); end if;
+    if new.status = 'completed' then
+      new.completed_at := now();
+      new.accepted_at  := coalesce(new.accepted_at, now());
+    end if;
+  end if;
+  return new;
+end $$;
+
+create trigger a_exchange_defaults before insert or update on public.exchanges
+  for each row execute function public.a_exchange_defaults();
+create trigger b_exchange_guard before insert or update on public.exchanges
+  for each row execute function public.b_exchange_guard();
+
+-- Keep listing and request status in step with exchanges.
+create or replace function public.exchange_sync() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare
+  l public.listings;
+begin
+  if tg_op = 'UPDATE' and new.status = old.status then return null; end if;
+  if new.listing_id is not null then
+    select * into l from public.listings where id = new.listing_id;
+  end if;
+
+  if new.status = 'requested' then
+    if new.request_id is not null then
+      update public.requests set status = 'matched' where id = new.request_id and status = 'open';
+    end if;
+  elsif new.status = 'accepted' then
+    if l.id is not null and l.kind in ('item','product') then
+      update public.listings set status = 'reserved' where id = l.id and status = 'available';
+    end if;
+    if new.request_id is not null then
+      update public.requests set status = 'matched' where id = new.request_id and status = 'open';
+    end if;
+  elsif new.status = 'completed' then
+    if l.id is not null and l.kind in ('item','product') then
+      update public.listings set status = 'completed' where id = l.id;
+    end if;
+    if new.request_id is not null then
+      update public.requests set status = 'fulfilled' where id = new.request_id;
+    end if;
+  elsif new.status in ('declined','cancelled') then
+    if l.id is not null and l.status = 'reserved' and not exists (
+        select 1 from public.exchanges
+        where listing_id = l.id and status = 'accepted' and id <> new.id) then
+      update public.listings set status = 'available' where id = l.id;
+    end if;
+    if new.request_id is not null and not exists (
+        select 1 from public.exchanges
+        where request_id = new.request_id and status in ('requested','accepted') and id <> new.id) then
+      update public.requests set status = 'open' where id = new.request_id and status = 'matched';
+    end if;
+  end if;
+  return null;
+end $$;
+
+create trigger exchange_sync after insert or update on public.exchanges
+  for each row execute function public.exchange_sync();
+
+-- ---------------------------------------------------------------------
+-- 6. SEVA: volunteer hours
+-- ---------------------------------------------------------------------
+create table public.seva_hours (
+  id           uuid primary key default gen_random_uuid(),
+  volunteer_id uuid not null references public.profiles(id) on delete cascade,
+  activity     text not null,
+  hours        numeric(4,1) not null check (hours > 0 and hours <= 12),
+  served_on    date not null default current_date,
+  approved     boolean not null default false,
+  is_sample    boolean not null default false,
+  created_at   timestamptz not null default now()
+);
+
+-- ---------------------------------------------------------------------
+-- 7. MATCHING
+-- ---------------------------------------------------------------------
+create or replace function public.find_matches(p_request uuid)
+returns setof public.listings
+language sql stable set search_path = public, extensions as $$
+  select l.*
+  from public.listings l
+  join public.requests r on r.id = p_request
+  where l.status = 'available'
+    and l.kind = r.kind
+    and l.owner_id <> r.requester_id
+    and (l.category = r.category or extensions.similarity(l.title, r.title) > 0.2)
+  order by (l.category = r.category) desc,
+           extensions.similarity(l.title || ' ' || coalesce(l.description, ''),
+                                 r.title || ' ' || coalesce(r.description, '')) desc,
+           l.created_at desc
+  limit 10
+$$;
+
+create or replace function public.find_needs(p_listing uuid)
+returns setof public.requests
+language sql stable set search_path = public, extensions as $$
+  select r.*
+  from public.requests r
+  join public.listings l on l.id = p_listing
+  where r.status = 'open'
+    and r.kind = l.kind
+    and r.requester_id <> l.owner_id
+    and (r.category = l.category or extensions.similarity(l.title, r.title) > 0.2)
+  order by (r.category = l.category) desc,
+           extensions.similarity(l.title, r.title) desc,
+           r.created_at desc
+  limit 10
+$$;
+
+-- ---------------------------------------------------------------------
+-- 8. IMPACT LEDGER (public numbers, no personal data)
+-- ---------------------------------------------------------------------
+create or replace function public.impact_stats(include_samples boolean default false)
+returns json
+language sql stable security definer set search_path = public as $$
+  with
+  p  as (select * from public.profiles         where include_samples or not is_sample),
+  l  as (select * from public.listings         where include_samples or not is_sample),
+  r  as (select * from public.requests         where include_samples or not is_sample),
+  ea as (select * from public.exchanges        where include_samples or not is_sample),
+  e  as (select * from ea where status = 'completed'),
+  b  as (select * from public.material_batches where include_samples or not is_sample),
+  s  as (select * from public.seva_hours       where approved and (include_samples or not is_sample))
+  select json_build_object(
+    'members',            (select count(*) from p),
+    'verified_members',   (select count(*) from p where verified),
+    'members_by_type',    (select coalesce(json_object_agg(member_type, c), '{}'::json)
+                           from (select member_type, count(*) c from p group by member_type) x),
+    'items_listed',       (select count(*) from l where kind = 'item'),
+    'skills_listed',      (select count(*) from l where kind = 'skill'),
+    'products_listed',    (select count(*) from l where kind = 'product'),
+    'requests_posted',    (select count(*) from r),
+    'requests_fulfilled', (select count(*) from r where status = 'fulfilled'),
+    'exchanges_completed',(select count(*) from e),
+    'exchanges_by_type',  (select coalesce(json_object_agg(exchange_type, c), '{}'::json)
+                           from (select exchange_type, count(*) c from e group by exchange_type) x),
+    'money_saved',        (select coalesce(sum(greatest(replacement_value - amount_paid, 0)), 0) from e),
+    'income_earned',      (select coalesce(sum(maker_earning), 0) from e),
+    'material_collected_kg', (select coalesce(sum(weight_kg), 0) from b),
+    'batches_converted',  (select count(*) from b where status = 'converted'),
+    'waste_diverted_kg',  (select coalesce(sum(weight_kg), 0) from e where exchange_type in ('give','lend','sell'))
+                        + (select coalesce(sum(weight_kg), 0) from b),
+    'seva_hours',         (select coalesce(sum(hours), 0) from s),
+    'values', json_build_object(
+      'aparigraha', json_build_object(
+          'gives',       (select count(*) from e where exchange_type = 'give'),
+          'value_given', (select coalesce(sum(replacement_value), 0) from e where exchange_type = 'give')),
+      'seva', json_build_object(
+          'hours',       (select coalesce(sum(hours), 0) from s),
+          'volunteers',  (select count(distinct volunteer_id) from s)),
+      'cooperation', json_build_object(
+          'lends',       (select count(*) from e where exchange_type = 'lend'),
+          'connections', (select count(distinct (least(provider_id, receiver_id), greatest(provider_id, receiver_id))) from e)),
+      'dignity_of_labour', json_build_object(
+          'jobs',        (select count(*) from e where exchange_type in ('service','product_sale')),
+          'income',      (select coalesce(sum(maker_earning), 0) from e)),
+      'integrity', json_build_object(
+          'kept',        (select count(*) from ea where status = 'completed'),
+          'broken',      (select count(*) from ea where status = 'cancelled' and accepted_at is not null))
+    )
+  )
+$$;
+
+-- Only volunteers/admins may mark records as "sample" (excluded from impact).
+create or replace function public.protect_sample_flag() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null or public.is_staff() then return new; end if;
+  if tg_op = 'INSERT' and new.is_sample then
+    raise exception 'Only volunteers or admins can create sample records';
+  end if;
+  if tg_op = 'UPDATE' and new.is_sample is distinct from old.is_sample then
+    raise exception 'Only volunteers or admins can change the sample flag';
+  end if;
+  return new;
+end $$;
+
+do $$
+declare t text;
+begin
+  foreach t in array array['profiles','listings','requests','exchanges','material_batches','seva_hours'] loop
+    execute format('drop trigger if exists protect_sample_flag on public.%I', t);
+    execute format('create trigger protect_sample_flag before insert or update on public.%I
+                    for each row execute function public.protect_sample_flag()', t);
+  end loop;
+end $$;
+
+-- ---------------------------------------------------------------------
