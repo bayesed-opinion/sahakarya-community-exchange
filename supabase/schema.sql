@@ -475,3 +475,95 @@ begin
 end $$;
 
 -- ---------------------------------------------------------------------
+-- 9. ROW LEVEL SECURITY
+-- ---------------------------------------------------------------------
+alter table public.profiles         enable row level security;
+alter table public.profile_contacts enable row level security;
+alter table public.listings         enable row level security;
+alter table public.requests         enable row level security;
+alter table public.exchanges        enable row level security;
+alter table public.material_batches enable row level security;
+alter table public.seva_hours       enable row level security;
+
+-- profiles
+create policy profiles_read   on public.profiles for select to authenticated using (true);
+create policy profiles_add    on public.profiles for insert to authenticated
+  with check (public.is_staff() and user_id is null and role = 'member');
+create policy profiles_edit   on public.profiles for update to authenticated
+  using (user_id = auth.uid() or public.is_staff())
+  with check (user_id = auth.uid() or public.is_staff());
+create policy profiles_delete on public.profiles for delete to authenticated using (public.is_admin());
+
+-- contacts
+create policy contacts_read on public.profile_contacts for select to authenticated using (
+  profile_id = public.my_profile_id()
+  or public.is_staff()
+  or exists (
+    select 1 from public.exchanges e
+    where e.status in ('accepted','completed')
+      and ((e.provider_id = public.my_profile_id() and e.receiver_id = profile_contacts.profile_id)
+        or (e.receiver_id = public.my_profile_id() and e.provider_id = profile_contacts.profile_id))));
+create policy contacts_add  on public.profile_contacts for insert to authenticated
+  with check (profile_id = public.my_profile_id() or public.is_staff());
+create policy contacts_edit on public.profile_contacts for update to authenticated
+  using (profile_id = public.my_profile_id() or public.is_staff());
+
+-- listings
+create policy listings_read   on public.listings for select to authenticated using (true);
+create policy listings_add    on public.listings for insert to authenticated
+  with check (owner_id = public.my_profile_id() or public.is_staff());
+create policy listings_edit   on public.listings for update to authenticated
+  using (owner_id = public.my_profile_id() or public.is_staff());
+create policy listings_delete on public.listings for delete to authenticated
+  using (owner_id = public.my_profile_id() or public.is_staff());
+
+-- requests
+create policy requests_read   on public.requests for select to authenticated using (true);
+create policy requests_add    on public.requests for insert to authenticated
+  with check (requester_id = public.my_profile_id() or public.is_staff());
+create policy requests_edit   on public.requests for update to authenticated
+  using (requester_id = public.my_profile_id() or public.is_staff());
+create policy requests_delete on public.requests for delete to authenticated
+  using (requester_id = public.my_profile_id() or public.is_staff());
+
+-- exchanges
+create policy exchanges_read on public.exchanges for select to authenticated
+  using (public.my_profile_id() in (provider_id, receiver_id) or public.is_staff());
+create policy exchanges_add  on public.exchanges for insert to authenticated
+  with check (public.is_staff()
+              or (public.my_profile_id() in (provider_id, receiver_id) and status = 'requested'));
+create policy exchanges_edit on public.exchanges for update to authenticated
+  using (public.my_profile_id() in (provider_id, receiver_id) or public.is_staff());
+
+-- material batches
+create policy batches_read   on public.material_batches for select to authenticated using (true);
+create policy batches_add    on public.material_batches for insert to authenticated with check (public.is_staff());
+create policy batches_edit   on public.material_batches for update to authenticated using (public.is_staff());
+create policy batches_delete on public.material_batches for delete to authenticated using (public.is_admin());
+
+-- seva hours
+create policy seva_read    on public.seva_hours for select to authenticated using (true);
+create policy seva_add     on public.seva_hours for insert to authenticated
+  with check (public.is_staff() or (volunteer_id = public.my_profile_id() and approved = false));
+create policy seva_approve on public.seva_hours for update to authenticated using (public.is_admin());
+create policy seva_delete  on public.seva_hours for delete to authenticated
+  using (public.is_admin() or (volunteer_id = public.my_profile_id() and approved = false));
+
+-- ---------------------------------------------------------------------
+-- 10. GRANTS
+-- ---------------------------------------------------------------------
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant execute on function public.impact_stats(boolean) to anon, authenticated;
+grant execute on function public.find_matches(uuid), public.find_needs(uuid),
+                          public.my_profile_id(), public.is_staff(), public.is_admin() to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 11. PHOTO STORAGE
+-- ---------------------------------------------------------------------
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('photos', 'photos', true, 5242880, array['image/jpeg','image/png','image/webp'])
+on conflict (id) do nothing;
+
+create policy photos_read   on storage.objects for select using (bucket_id = 'photos');
+create policy photos_upload on storage.objects for insert to authenticated with check (bucket_id = 'photos');
